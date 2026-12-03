@@ -269,4 +269,39 @@ final class GameEngineTests: XCTestCase {
         let islandTop = engine.terrain.surfaceY(atWorldX: islandX)!
         XCTAssertTrue(engine.isValidTeleportTarget(CGPoint(x: islandX, y: islandTop + 80)), "Teleport should allow open air above solid land")
     }
+
+    // MARK: - Procedural audio
+
+    func testEverySoundEffectRendersCleanAudio() {
+        for effect in SoundEffect.allCases {
+            for variant in 0..<effect.variantCount {
+                let samples = SoundSynth.render(effect, variant: variant, sampleRate: 44100)
+                XCTAssertGreaterThan(samples.count, 1000, "\(effect) is too short")
+                var peak: Float = 0
+                for s in samples {
+                    XCTAssertTrue(s.isFinite, "\(effect) produced a non-finite sample")
+                    peak = max(peak, abs(s))
+                }
+                XCTAssertLessThanOrEqual(peak, 1.0, "\(effect) clips")
+                XCTAssertGreaterThan(peak, 0.1, "\(effect) is silent")
+            }
+        }
+    }
+
+    func testMusicLoopIsSeamlessLength() {
+        let music = MusicComposer.renderLoop(sampleRate: 22050)
+        let expected = Int(MusicComposer.bar * Double(MusicComposer.bars) * 22050)
+        XCTAssertEqual(music.left.count, music.right.count)
+        XCTAssertEqual(music.left.count, expected)
+        // Loop seam: last and first samples should be close (tails wrap around)
+        XCTAssertLessThan(abs(music.left[0] - music.left[music.left.count - 1]), 0.2)
+    }
+
+    func testDebrisColorsComeFromTerrain() {
+        let terrain = TerrainMap(style: MapStyle.allCases[0], theme: .alpineSunset, seed: 7)
+        let x = WorldConstants.width * 0.5
+        guard let top = terrain.surfaceY(atWorldX: x) else { return }
+        let colors = terrain.sampleColors(around: CGPoint(x: x, y: top - 40), radius: 30, count: 3)
+        XCTAssertFalse(colors.isEmpty, "Expected solid ground around a buried point")
+    }
 }

@@ -77,6 +77,30 @@ final class TerrainMap {
         return isSolidPixel(px: px, py: py)
     }
 
+    /// Up to `count` (un-premultiplied) terrain colors sampled on a ring just
+    /// outside a crater, used to tint explosion debris like the ground it came from.
+    func sampleColors(around center: CGPoint, radius: CGFloat, count: Int) -> [(r: UInt8, g: UInt8, b: UInt8)] {
+        var colors: [(r: UInt8, g: UInt8, b: UInt8)] = []
+        let ring = radius + 6 * worldScale
+        let probes = 24
+        for k in 0..<probes {
+            if colors.count >= count { break }
+            // Start below the blast: that's where most of the material is
+            let angle = -CGFloat.pi * 0.5 + CGFloat(k) / CGFloat(probes) * .pi * 2
+            let p = CGPoint(x: center.x + cos(angle) * ring, y: center.y + sin(angle) * ring)
+            let (px, py) = worldToPixel(p)
+            guard isSolidPixel(px: px, py: py) else { continue }
+            let off = ((pixelHeight - 1 - py) * pixelWidth + px) * 4
+            let a = Int(rgbaBuffer[off + 3])
+            guard a > 16 else { continue }
+            let r = UInt8(min(255, Int(rgbaBuffer[off]) * 255 / a))
+            let g = UInt8(min(255, Int(rgbaBuffer[off + 1]) * 255 / a))
+            let b = UInt8(min(255, Int(rgbaBuffer[off + 2]) * 255 / a))
+            colors.append((r: r, g: g, b: b))
+        }
+        return colors
+    }
+
     func isSolidCircle(center: CGPoint, radius: CGFloat) -> Bool {
         let minX = max(0, Int(floor((center.x - radius) / worldScale)))
         let maxX = min(pixelWidth - 1, Int(ceil((center.x + radius) / worldScale)))

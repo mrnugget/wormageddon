@@ -11,6 +11,8 @@ A native tvOS turn-based artillery game inspired by *Worms Armageddon*, built in
 - **2–3 Player Local Multiplayer**: Hotseat turn banners, 45s turn timer, team health bars, and victory summary.
 - **Pixel-Level Destructible Terrain**: 4 procedural layouts (*Archipel*, *Gipfel*, *Schlucht*, *Festung*) plus 8 hand-painted Hedgewars maps (*Käse-Insel*, *Riesentorte*, *Pilzwald*, *Märchenburg*, *Piratenflagge*, *Hängematte*, *Igel-Liebe*, *Krakenmeer*) and 3 themes (*Goldener Abend*, *Smaragd-Inseln*, *Zauber-Nacht*) with charred craters, destructible wildflowers & trees, fall damage, supply crates, and Sudden Death rising water.
 - **6 Weapons**: Bazooka, Granate, Streubombe, Schrotflinte (2 shots), Luftangriff, and Heilige Granate.
+- **Synthesized Sound & Music**: Every effect (34 of them, with pitch variants), a seaside ambience bed and an original 16-bar "storybook march" are synthesized in code at launch (`Engine/Synth.swift`), so there are no audio files. Effects are panned by where they happen on screen, run through a short room reverb, and the music ducks under big blasts.
+- **Game Feel**: Trauma-based camera shake with roll, hit-stop on heavy hits, slow motion on knockouts, zoom punch, screen flashes, layered particle explosions with terrain-tinted debris and smouldering craters, rocket and grenade trails, worm squash & stretch, blinking, dropping gravestones, punchy damage numbers, a ticking last-5-seconds timer, and announcer stingers (*Doppeltreffer!*, *Volltreffer!*, *Eigentor!*).
 - **Siri Remote & Game Controllers**: Works with just the Apple TV Siri Remote (pass around between turns) or Bluetooth PlayStation / Xbox / Switch Pro / MFi controllers.
 
 ## Controls

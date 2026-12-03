@@ -35,6 +35,11 @@ final class WormNode: SKNode {
     private static let skin = SKColor(red: 1.0, green: 0.74, blue: 0.72, alpha: 1)
     private var showingTombstone = false
 
+    // Squash & stretch spring: > 0 squashes (wide + short), < 0 stretches.
+    private var squash: CGFloat = 0
+    private var squashVelocity: CGFloat = 0
+    private var lastSyncTime: TimeInterval?
+
     init(worm: WormState, team: TeamDescriptor) {
         self.wormID = worm.id
         self.teamColor = team.color
@@ -300,6 +305,9 @@ final class WormNode: SKNode {
         }
         isHidden = false
 
+        let dt = CGFloat(min(0.05, max(0, time - (lastSyncTime ?? time))))
+        lastSyncTime = time
+
         if !worm.isAlive {
             if !showingTombstone {
                 showingTombstone = true
@@ -309,6 +317,20 @@ final class WormNode: SKNode {
                 groundShadow.isHidden = false
                 tombstoneNode.isHidden = false
                 tombstoneNode.zRotation = 0
+                // The grave drops in from above and lands with a squash
+                tombstoneNode.removeAllActions()
+                tombstoneNode.position = CGPoint(x: 0, y: 150)
+                tombstoneNode.alpha = 0
+                tombstoneNode.setScale(1.0)
+                let fall = SKAction.moveTo(y: 0, duration: 0.42)
+                fall.timingMode = .easeIn
+                tombstoneNode.run(.sequence([
+                    .wait(forDuration: 0.25),
+                    .group([fall, .fadeIn(withDuration: 0.12)]),
+                    .scaleX(to: 1.3, y: 0.7, duration: 0.06),
+                    .scaleX(to: 0.9, y: 1.12, duration: 0.09),
+                    .scale(to: 1.0, duration: 0.1)
+                ]))
             }
             return
         }
@@ -322,8 +344,23 @@ final class WormNode: SKNode {
         // Facing & gentle walk squish / idle breathe
         let walkSquish = sin(worm.walkPhase) * 0.08
         let breathe = sin(time * 3.4 + Double(worm.id)) * 0.03
-        bodyContainer.xScale = worm.facing * (1.0 - walkSquish)
-        bodyContainer.yScale = 1.0 + walkSquish + CGFloat(breathe)
+        // Damped spring back to rest after a landing squash / jump stretch
+        let stiffness: CGFloat = 340
+        let damping: CGFloat = 13
+        squashVelocity += (-stiffness * squash - damping * squashVelocity) * dt
+        squash += squashVelocity * dt
+        squash = max(-0.45, min(0.45, squash))
+
+        bodyContainer.xScale = worm.facing * (1.0 - walkSquish) * (1.0 + squash)
+        bodyContainer.yScale = (1.0 + walkSquish + CGFloat(breathe)) * (1.0 - squash)
+        // Keep the belly on the ground while squashing
+        bodyContainer.position.y = -14 * squash
+
+        // Blink every few seconds (offset per worm so they don't sync up)
+        let blinkCycle = (time + Double(wormID) * 1.7).truncatingRemainder(dividingBy: 3.8)
+        let eyeScale: CGFloat = blinkCycle < 0.12 ? 0.12 : 1.0
+        leftEye.yScale = eyeScale
+        rightEye.yScale = eyeScale
         bodyContainer.zRotation = worm.isGrounded ? 0 : worm.tumbleSpin
 
         // Bandana flutter
@@ -369,6 +406,12 @@ final class WormNode: SKNode {
         if isActive {
             activePointer.position.y = 80 + CGFloat(sin(time * 6.5) * 5.0)
         }
+    }
+
+    /// Kick the squash spring: positive = landing squash, negative = jump stretch.
+    func punchSquash(_ amount: CGFloat) {
+        squash = amount
+        squashVelocity = 0
     }
 
     private func rebuildWeaponGraphic(for weapon: WeaponKind) {

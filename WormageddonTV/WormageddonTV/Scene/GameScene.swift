@@ -86,7 +86,33 @@ final class GameScene: SKScene {
     private var lastUpdateTime: TimeInterval = 0
     private var elapsedTime: TimeInterval = 0
     private var renderedTerrainRevision: Int = -1
-    private var shakeIntensity: CGFloat = 0
+
+    // Game feel ("juice"): trauma shake, hit-stop, slow motion, zoom punch
+    private var cameraShake = CameraShake()
+    private var cameraBasePosition = CGPoint.zero
+    private var cameraBaseScale: CGFloat = 1.0
+    private var zoomPunch: CGFloat = 0
+    private var hitStopRemaining: TimeInterval = 0
+    private var slowMoRemaining: TimeInterval = 0
+    private let slowMoDuration: TimeInterval = 1.1
+
+    // Per-entity state from last frame, to detect landings, deaths and steps
+    private var wormWasAlive: [Int: Bool] = [:]
+    private var wormWasGrounded: [Int: Bool] = [:]
+    private var wormLastVelocityY: [Int: CGFloat] = [:]
+    private var wormLastWalkStep: [Int: Int] = [:]
+    private var crateWasParachuting: [Int: Bool] = [:]
+    private var projectileTrails: [Int: SKNode] = [:]
+    private var wasCharging = false
+    private var lastWeaponBarOpen = false
+    private var lastSelectedWeapon: WeaponKind?
+    private var lastTickSecond = -1
+
+    // Per-turn scoring for announcer stingers
+    private var turnEnemyHits = Set<Int>()
+    private var turnAnnouncedHits = 0
+    private var turnAnnouncedOwnGoal = false
+    private var waterGlints: [(node: SKSpriteNode, phase: Double, speed: CGFloat)] = []
 
     // Input provider supplied by GameViewController
     var inputProvider: (() -> InputSnapshot)?
@@ -278,14 +304,32 @@ final class GameScene: SKScene {
         let startTarget = engine.activeWorm?.position ?? CGPoint(x: WorldConstants.width * 0.5, y: WorldConstants.height * 0.45)
         hudCamera.position = clampedCameraPosition(for: startTarget, scale: 1.0)
         hudCamera.setScale(1.0)
+        cameraBasePosition = hudCamera.position
+        cameraBaseScale = 1.0
         addChild(hudCamera)
         self.camera = hudCamera
+
+        // Soft plum vignette framing the action (under the HUD)
+        let vignette = JuiceFX.makeVignette()
+        vignette.zPosition = 90
+        hudCamera.addChild(vignette)
 
         hudLayer.zPosition = 100
         hudCamera.addChild(hudLayer)
         buildHUD()
         buildWeaponBar()
         updateHUD()
+
+        for worm in engine.worms {
+            wormWasAlive[worm.id] = worm.isAlive
+            wormWasGrounded[worm.id] = worm.isGrounded
+        }
+        SoundEngine.shared.startMusic()
+    }
+
+    override func willMove(from view: SKView) {
+        SoundEngine.shared.stopCharge()
+        SoundEngine.shared.stopMusic()
     }
 
     // MARK: - Backdrop Construction (2880 × 1500 World)
@@ -328,6 +372,13 @@ final class GameScene: SKScene {
             glow.zPosition = 1
             skyLayer.addChild(glow)
         }
+        // Slowly turning light shafts (softer moonbeams at night)
+        let sunRays = JuiceFX.makeSunRays(color: theme.sunColor)
+        sunRays.position = sunPos
+        sunRays.zPosition = 0.5
+        sunRays.alpha = theme.showsStars ? 0.5 : 1.0
+        skyLayer.addChild(sunRays)
+
         let sunDisc = SKShapeNode(circleOfRadius: 74)
         sunDisc.fillColor = theme.sunColor
         sunDisc.strokeColor = Art.ink.withAlphaComponent(0.35)
@@ -377,6 +428,16 @@ final class GameScene: SKScene {
             bird.zPosition = 6
             cloudLayer.addChild(bird)
             skyBirds.append((bird, CGFloat(34 + i * 7), Double(i) * 1.3))
+        }
+
+        // Twinkling glints on the water surface
+        waterGlints.removeAll()
+        for i in 0..<18 {
+            let glint = JuiceFX.makeWaterGlint()
+            glint.position = CGPoint(x: CGFloat(i) * (WorldConstants.width / 18) + CGFloat((i * 53) % 120), y: engine.waterY)
+            glint.zPosition = 27
+            worldLayer.addChild(glint)
+            waterGlints.append((glint, Double(i) * 1.37, CGFloat(8 + (i % 4) * 5)))
         }
 
         // Drifting pollen motes across the larger world
@@ -1030,10 +1091,31 @@ final class GameScene: SKScene {
         if lastUpdateTime == 0 {
             lastUpdateTime = currentTime
         }
-        let dt = min(0.05, max(0, currentTime - lastUpdateTime))
+        let realDt = min(0.05, max(0, currentTime - lastUpdateTime))
         lastUpdateTime = currentTime
 
-        guard !isGameplayPaused else { return }
+        guard !isGameplayPaused else {
+            if wasCharging {
+                wasCharging = false
+                SoundEngine.shared.stopCharge()
+            }
+            return
+        }
+
+        // Hit-stop freezes the world for a few frames on heavy hits; slow motion
+        // eases back to full speed after a knockout. Camera and audio keep real time.
+        var timeScale: CGFloat = 1.0
+        if hitStopRemaining > 0 {
+            hitStopRemaining -= realDt
+            timeScale = 0.02
+        } else if slowMoRemaining > 0 {
+            slowMoRemaining = max(0, slowMoRemaining - realDt)
+            let k = CGFloat(slowMoRemaining / slowMoDuration)
+            timeScale = 1.0 - 0.72 * k * k
+        }
+        speed = timeScale
+        let dt = realDt * TimeInterval(timeScale)
+        SoundEngine.shared.update(dt: realDt)
 
         elapsedTime += dt
 
@@ -1071,7 +1153,7 @@ final class GameScene: SKScene {
             updateEnvironment(dt: dt)
             syncWorms()
             syncCrates()
-            updateCamera(dt: dt)
+            updateCamera(dt: realDt)
             updateHUD()
             return
         }
@@ -1084,15 +1166,99 @@ final class GameScene: SKScene {
 
         engine.update(dt: dt, input: &input)
         handleEngineEvents(engine.drainEvents())
+        updateFeedbackSounds()
 
         syncTerrainTextureIfNeeded()
         updateEnvironment(dt: dt)
         syncWorms()
+        detectWormTransitions()
         syncProjectiles()
         syncCrates()
         updateAimingAndOverlays()
-        updateCamera(dt: dt)
+        updateCamera(dt: realDt)
         updateHUD()
+    }
+
+    /// Charge tone, weapon bar whoosh and weapon-select clicks.
+    private func updateFeedbackSounds() {
+        var isCharging = false
+        if case .charging = engine.phase { isCharging = true }
+        if isCharging != wasCharging {
+            wasCharging = isCharging
+            if isCharging {
+                SoundEngine.shared.startCharge()
+            } else {
+                SoundEngine.shared.stopCharge()
+            }
+        }
+
+        if engine.isWeaponBarOpen != lastWeaponBarOpen {
+            lastWeaponBarOpen = engine.isWeaponBarOpen
+            SoundEngine.shared.play(.weaponBarOpen, volume: lastWeaponBarOpen ? 1.0 : 0.6)
+        }
+
+        let weapon = engine.selectedWeapon
+        if weapon != lastSelectedWeapon {
+            var isBanner = false
+            if case .turnBanner = engine.phase { isBanner = true }
+            if lastSelectedWeapon != nil && !isBanner {
+                SoundEngine.shared.play(.weaponSelect)
+            }
+            lastSelectedWeapon = weapon
+        }
+    }
+
+    /// Landings (squash + dust + thud), footsteps and knockouts, derived by
+    /// comparing each worm with its state on the previous frame.
+    private func detectWormTransitions() {
+        for worm in engine.worms {
+            let id = worm.id
+            let wasAlive = wormWasAlive[id] ?? worm.isAlive
+            wormWasAlive[id] = worm.isAlive
+            if wasAlive && !worm.isAlive {
+                if worm.isDrowned {
+                    slowMoRemaining = max(slowMoRemaining, slowMoDuration * 0.6)
+                } else {
+                    wormKnockedOut(worm)
+                }
+            }
+            guard worm.isAlive, let node = wormNodes[id] else { continue }
+
+            let wasGrounded = wormWasGrounded[id] ?? worm.isGrounded
+            let lastVY = wormLastVelocityY[id] ?? 0
+            if !wasGrounded && worm.isGrounded && lastVY < -240 {
+                let strength = min(1.0, (-lastVY - 240) / 700)
+                node.punchSquash(0.14 + 0.30 * strength)
+                let feet = CGPoint(x: worm.position.x, y: worm.position.y - 14)
+                JuiceFX.dust(at: feet, in: fxLayer, amount: 4 + Int(strength * 9), spread: 12 + 18 * strength)
+                SoundEngine.shared.play(.land, at: feet, volume: Float(0.45 + 0.55 * strength))
+                if strength > 0.45 { cameraShake.add(0.16 * strength) }
+            }
+            wormWasGrounded[id] = worm.isGrounded
+            wormLastVelocityY[id] = worm.velocity.dy
+
+            if worm.isGrounded && id == engine.activeWormID {
+                let step = Int(floor(worm.walkPhase / .pi))
+                if let last = wormLastWalkStep[id], last != step {
+                    let feet = CGPoint(x: worm.position.x - worm.facing * 6, y: worm.position.y - 14)
+                    SoundEngine.shared.play(.footstep, at: feet)
+                    if step % 2 == 0 {
+                        JuiceFX.dust(at: feet, in: fxLayer, amount: 2, spread: 4)
+                    }
+                }
+                wormLastWalkStep[id] = step
+            }
+        }
+    }
+
+    private func wormKnockedOut(_ worm: WormState) {
+        let teamColor = engine.teams[worm.teamIndex].descriptor.color
+        JuiceFX.confetti(at: worm.position, in: fxLayer, colors: [teamColor, Art.sun, Art.cream])
+        JuiceFX.hitSparks(at: worm.position, in: fxLayer, color: teamColor)
+        spawnFloatingText("K.O.!", at: CGPoint(x: worm.position.x, y: worm.position.y + 70), color: Art.coral, fontSize: 40)
+        SoundEngine.shared.play(.wormDeath, at: worm.position)
+        cameraShake.add(0.25)
+        slowMoRemaining = slowMoDuration
     }
 
     private func syncTerrainTextureIfNeeded() {
@@ -1138,6 +1304,15 @@ final class GameScene: SKScene {
             if mote.position.y < engine.waterY { mote.position.y = WorldConstants.height - 20 }
         }
 
+        for item in waterGlints {
+            item.node.position.x += item.speed * CGFloat(dt)
+            if item.node.position.x > WorldConstants.width + 40 { item.node.position.x = -40 }
+            let wave = sin(item.node.position.x * 0.014 + CGFloat(elapsedTime * 2.7 + 1.4)) * 7.5
+            item.node.position.y = engine.waterY + wave - 10
+            let s = max(0, sin(elapsedTime * 1.3 + item.phase))
+            item.node.alpha = CGFloat(pow(s, 6)) * 0.85
+        }
+
         updateWaterWave(node: waterBackWave, baseY: engine.waterY + 8, phase: elapsedTime * 1.9, amp: 6.0, color: engine.config.mapTheme.waterColor.withAlphaComponent(0.55))
         updateWaterWave(node: waterFrontWave, baseY: engine.waterY, phase: elapsedTime * 2.7 + 1.4, amp: 7.5, color: engine.config.mapTheme.waterColor)
     }
@@ -1177,6 +1352,10 @@ final class GameScene: SKScene {
             node.removeFromParent()
             projectileNodes.removeValue(forKey: id)
         }
+        for (id, trail) in projectileTrails where !activeIDs.contains(id) {
+            JuiceFX.retireTrail(trail)
+            projectileTrails.removeValue(forKey: id)
+        }
 
         for proj in engine.projectiles {
             let node: SKNode
@@ -1186,8 +1365,20 @@ final class GameScene: SKScene {
                 node = makeProjectileNode(for: proj)
                 entityLayer.addChild(node)
                 projectileNodes[proj.id] = node
+                if let trail = JuiceFX.makeTrail(for: proj.weapon, isSubmunition: proj.isSubmunition, in: fxLayer) {
+                    projectileTrails[proj.id] = trail
+                }
             }
             node.position = proj.position
+            if let trail = projectileTrails[proj.id] {
+                // Rocket exhaust sits behind the nose, opposite the flight direction
+                if proj.weapon == .bazooka || proj.weapon == .airstrike {
+                    let len = max(1, hypot(proj.velocity.dx, proj.velocity.dy))
+                    trail.position = CGPoint(x: proj.position.x - proj.velocity.dx / len * 18, y: proj.position.y - proj.velocity.dy / len * 18)
+                } else {
+                    trail.position = proj.position
+                }
+            }
             if let body = node.childNode(withName: "body") {
                 if proj.weapon == .sheep {
                     body.xScale = proj.sheepDirection >= 0 ? 1 : -1
@@ -1204,9 +1395,7 @@ final class GameScene: SKScene {
                 label.text = "\(sec)"
                 label.fontColor = fuse < 1.0 ? Art.coral : Art.cream
             }
-            if (proj.weapon == .bazooka || proj.weapon == .airstrike || (proj.weapon == .clusterBomb && proj.isSubmunition)) && Int(elapsedTime * 60) % 2 == 0 {
-                spawnSmokePuff(at: proj.position, radius: proj.isSubmunition ? 4 : 6, alpha: 0.52)
-            } else if proj.weapon == .dynamite && Int(elapsedTime * 60) % 5 == 0 {
+            if proj.weapon == .dynamite && Int(elapsedTime * 60) % 5 == 0 {
                 spawnSmokePuff(at: CGPoint(x: proj.position.x, y: proj.position.y + 18), radius: 4, alpha: 0.65)
             }
         }
@@ -1286,6 +1475,15 @@ final class GameScene: SKScene {
                 crateNodes[crate.id] = node
             }
             node.position = crate.position
+            let wasFalling = crateWasParachuting[crate.id] ?? crate.isParachuting
+            if wasFalling && !crate.isParachuting {
+                let base = CGPoint(x: crate.position.x, y: crate.position.y - 18)
+                JuiceFX.dust(at: base, in: fxLayer, amount: 8, spread: 22)
+                SoundEngine.shared.play(.crateLand, at: base)
+                node.setScale(1.0)
+                node.run(.sequence([.scaleX(to: 1.18, y: 0.82, duration: 0.06), .scale(to: 1.0, duration: 0.18)]))
+            }
+            crateWasParachuting[crate.id] = crate.isParachuting
             if let chute = node.childNode(withName: "chute") {
                 chute.isHidden = !crate.isParachuting
                 if crate.isParachuting {
@@ -1535,6 +1733,12 @@ final class GameScene: SKScene {
                 target = worm.position
                 targetScale = 1.04
             }
+        case .charging(let power):
+            // Lean in slightly while charging to build tension
+            if let worm = engine.activeWorm, worm.isAlive {
+                target = worm.position
+                targetScale = 1.02 - 0.08 * power
+            }
         default:
             if let worm = engine.activeWorm, worm.isAlive {
                 target = worm.position
@@ -1543,25 +1747,36 @@ final class GameScene: SKScene {
         }
         }
 
+        // The smoothed "base" camera never sees the shake, so shake can't feed
+        // back into the follow lerp.
         let lerp = min(1.0, CGFloat(dt) * 4.5)
-        let newScale = hudCamera.xScale + (targetScale - hudCamera.xScale) * lerp
-        hudCamera.setScale(newScale)
-
-        let clampedTarget = clampedCameraPosition(for: target, scale: newScale)
-        var camPos = CGPoint(
-            x: hudCamera.position.x + (clampedTarget.x - hudCamera.position.x) * lerp,
-            y: hudCamera.position.y + (clampedTarget.y - hudCamera.position.y) * lerp
+        cameraBaseScale += (targetScale - cameraBaseScale) * lerp
+        let clampedTarget = clampedCameraPosition(for: target, scale: cameraBaseScale)
+        cameraBasePosition = CGPoint(
+            x: cameraBasePosition.x + (clampedTarget.x - cameraBasePosition.x) * lerp,
+            y: cameraBasePosition.y + (clampedTarget.y - cameraBasePosition.y) * lerp
         )
 
-        if shakeIntensity > 0.5 {
-            camPos.x += CGFloat.random(in: -shakeIntensity...shakeIntensity)
-            camPos.y += CGFloat.random(in: -shakeIntensity...shakeIntensity)
-            shakeIntensity *= pow(0.02, CGFloat(dt))
-        } else {
-            shakeIntensity = 0
-        }
+        zoomPunch *= CGFloat(pow(0.004, dt))
+        let shake = cameraShake.update(dt: dt)
+        hudCamera.setScale(cameraBaseScale * (1.0 - zoomPunch))
+        hudCamera.position = CGPoint(x: cameraBasePosition.x + shake.offset.x, y: cameraBasePosition.y + shake.offset.y)
+        hudCamera.zRotation = shake.angle
 
-        hudCamera.position = camPos
+        SoundEngine.shared.listenerX = cameraBasePosition.x
+        SoundEngine.shared.listenerHalfWidth = WorldConstants.viewportWidth * cameraBaseScale * 0.5
+    }
+
+    /// Shake + flash + zoom punch for an impact at `point`, scaled down with
+    /// distance from what the player is looking at.
+    private func impactFeedback(at point: CGPoint, trauma: CGFloat, flash: CGFloat = 0, punch: CGFloat = 0) {
+        let dist = hypot(point.x - cameraBasePosition.x, point.y - cameraBasePosition.y)
+        let falloff = max(0.25, 1.0 - dist / 1900)
+        cameraShake.add(trauma * falloff)
+        zoomPunch = max(zoomPunch, punch * falloff)
+        if flash > 0 {
+            JuiceFX.screenFlash(in: hudCamera, color: Art.cream, alpha: flash * falloff)
+        }
     }
 
     // MARK: - HUD Refresh (German + Clear Multi-Shot & Retreat)
@@ -1589,6 +1804,16 @@ final class GameScene: SKScene {
             urgent = displaySecs <= 5 && engine.phase == .playerControl
         }
         timerLabel.text = "\(displaySecs)"
+        // Last seconds: tick-tock and a heartbeat pulse on the timer
+        if urgent && displaySecs != lastTickSecond && displaySecs > 0 && !isCameraViewMode {
+            SoundEngine.shared.play(displaySecs <= 3 ? .timerTickUrgent : .timerTick)
+            timerLabel.removeAction(forKey: "pulse")
+            timerLabel.setScale(displaySecs <= 3 ? 1.55 : 1.3)
+            let settle = SKAction.scale(to: 1.0, duration: 0.25)
+            settle.timingMode = .easeOut
+            timerLabel.run(settle, withKey: "pulse")
+        }
+        lastTickSecond = displaySecs
         timerLabel.fontColor = urgent ? Art.coral : Art.cream
         timerBadge.strokeColor = urgent ? Art.coral : Art.cream.withAlphaComponent(0.25)
 
@@ -1761,35 +1986,57 @@ final class GameScene: SKScene {
     // MARK: - VFX & Audio Event Handling
 
     private func handleEngineEvents(_ events: [GameEvent]) {
+        var frameMaxDamage = 0
+        var frameHadExplosion = false
+        var frameOwnGoal = false
+
         for event in events {
             switch event {
             case .explosion(let center, let radius, let isHoly):
+                frameHadExplosion = true
                 spawnExplosionFX(at: center, radius: radius, isHoly: isHoly)
-                shakeIntensity = max(shakeIntensity, isHoly ? 32 : radius * 0.24)
-                SoundEngine.shared.play(isHoly ? .holyExplosion : .explosion)
+                let power = min(1.6, radius / 70)
+                if isHoly {
+                    impactFeedback(at: center, trauma: 0.95, flash: 0.55, punch: 0.07)
+                    SoundEngine.shared.play(.holyExplosion, at: center)
+                } else {
+                    impactFeedback(at: center, trauma: 0.22 + 0.38 * power, flash: 0.10 + 0.14 * power, punch: 0.025 * power)
+                    let effect: SoundEffect = radius < 45 ? .explosionSmall : (radius < 90 ? .explosion : .explosionBig)
+                    SoundEngine.shared.play(effect, at: center)
+                }
 
             case .shotgunTracer(let from, let to):
                 spawnShotgunTracer(from: from, to: to)
+                JuiceFX.hitSparks(at: to, in: fxLayer, color: Art.sun)
+                let angle = atan2(to.y - from.y, to.x - from.x)
+                JuiceFX.muzzleFlash(at: from, angle: angle, in: fxLayer)
+                cameraShake.addKick(dx: -cos(angle) * 22, dy: -sin(angle) * 22)
+                impactFeedback(at: from, trauma: 0.2)
 
             case .shotgunSecondShotReady(let pos):
                 spawnFloatingText("NOCH 1 SCHUSS!", at: CGPoint(x: pos.x, y: pos.y + 52), color: SKColor(red: 1.0, green: 0.86, blue: 0.30, alpha: 1), fontSize: 28)
 
             case .firePunchBurst(let pos, _):
-                spawnExplosionFX(at: pos, radius: 52, isHoly: false)
+                spawnExplosionFX(at: pos, radius: 40, isHoly: false)
                 spawnSparkleBurst(at: pos, color: SKColor(red: 1.0, green: 0.45, blue: 0.14, alpha: 1))
                 spawnFloatingText("FEUERFAUST!", at: CGPoint(x: pos.x, y: pos.y + 42), color: SKColor(red: 1.0, green: 0.62, blue: 0.18, alpha: 1), fontSize: 30)
-                shakeIntensity = max(shakeIntensity, 16)
-                SoundEngine.shared.play(.firePunch)
+                impactFeedback(at: pos, trauma: 0.4, flash: 0.12, punch: 0.03)
+                SoundEngine.shared.play(.firePunch, at: pos)
 
             case .baseballHit(let pos, let didHitEnemy):
                 spawnSparkleBurst(at: pos, color: Art.sun)
                 spawnFloatingText(didHitEnemy ? "HOMERUN!" : "DANEBEN!", at: CGPoint(x: pos.x, y: pos.y + 44), color: didHitEnemy ? Art.sun : Art.cream, fontSize: didHitEnemy ? 34 : 24)
-                if didHitEnemy { shakeIntensity = max(shakeIntensity, 14) }
-                SoundEngine.shared.play(.baseballCrack)
+                if didHitEnemy {
+                    JuiceFX.hitSparks(at: pos, in: fxLayer, color: Art.sun)
+                    impactFeedback(at: pos, trauma: 0.45, flash: 0.15, punch: 0.04)
+                    hitStopRemaining = max(hitStopRemaining, 0.12)
+                }
+                SoundEngine.shared.play(.baseballCrack, at: pos)
 
             case .ropeAttached(let anchor):
                 spawnSparkleBurst(at: anchor, color: Art.sun)
-                SoundEngine.shared.play(.ropeHook)
+                JuiceFX.dust(at: anchor, in: fxLayer, amount: 4, spread: 6)
+                SoundEngine.shared.play(.ropeHook, at: anchor)
 
             case .ropeMissed(let pos):
                 spawnFloatingText("KEIN HALT!", at: CGPoint(x: pos.x, y: pos.y + 42), color: Art.cream, fontSize: 22)
@@ -1797,8 +2044,9 @@ final class GameScene: SKScene {
             case .teleported(let from, let to):
                 spawnSparkleBurst(at: from, color: Art.lagoon)
                 spawnSparkleBurst(at: to, color: Art.sun)
+                JuiceFX.hitSparks(at: to, in: fxLayer, color: Art.lagoon)
                 spawnFloatingText("ZAPP!", at: CGPoint(x: to.x, y: to.y + 46), color: Art.sun, fontSize: 32)
-                SoundEngine.shared.play(.teleportWarp)
+                SoundEngine.shared.play(.teleportWarp, at: to)
 
             case .blowtorchSpark(let pos):
                 spawnSmokePuff(at: pos, radius: 9, alpha: 0.58)
@@ -1806,6 +2054,7 @@ final class GameScene: SKScene {
                 spark.fillColor = Bool.random() ? Art.lagoon : Art.sun
                 spark.strokeColor = .clear
                 spark.position = pos
+                spark.zPosition = JuiceFX.Z.sparks
                 fxLayer.addChild(spark)
                 spark.run(.sequence([.group([.moveBy(x: CGFloat.random(in: -26...26), y: CGFloat.random(in: -14...26), duration: 0.22), .fadeOut(withDuration: 0.22)]), .removeFromParent()]))
 
@@ -1816,70 +2065,146 @@ final class GameScene: SKScene {
                 flame.strokeColor = Art.coral
                 flame.lineWidth = 2
                 flame.position = pos
+                flame.zPosition = JuiceFX.Z.fire
                 fxLayer.addChild(flame)
                 flame.run(.sequence([.group([.moveBy(x: 0, y: -22, duration: 0.18), .scale(to: 0.2, duration: 0.18), .fadeOut(withDuration: 0.18)]), .removeFromParent()]))
-                SoundEngine.shared.play(.jetpackPuff)
+                SoundEngine.shared.play(.jetpackPuff, at: pos)
 
             case .sheepBaa(let pos):
                 spawnFloatingText("MÄH!!", at: CGPoint(x: pos.x, y: pos.y + 40), color: .white, fontSize: 28)
-                SoundEngine.shared.play(.sheepBaa)
+                SoundEngine.shared.play(.sheepBaa, at: pos)
 
             case .dynamitePlaced(let pos):
                 spawnFloatingText("LAUF WEG!", at: CGPoint(x: pos.x, y: pos.y + 46), color: SKColor(red: 1.0, green: 0.34, blue: 0.28, alpha: 1), fontSize: 30)
-                SoundEngine.shared.play(.dynamitePlace)
+                SoundEngine.shared.play(.dynamitePlace, at: pos)
 
-            case .wormDamaged(_, let amount, let pos):
-                spawnFloatingText("-\(amount)", at: CGPoint(x: pos.x, y: pos.y + 40), color: SKColor(red: 1.0, green: 0.36, blue: 0.32, alpha: 1), fontSize: 30)
-                SoundEngine.shared.play(.hurt)
+            case .wormDamaged(let wormID, let amount, let pos):
+                JuiceFX.damageNumber(amount, at: pos, in: fxLayer)
+                JuiceFX.hitSparks(at: pos, in: fxLayer, color: Art.coral)
+                SoundEngine.shared.play(.hurt, at: pos)
+                frameMaxDamage = max(frameMaxDamage, amount)
+                if let worm = engine.worms.first(where: { $0.id == wormID }) {
+                    if worm.teamIndex == engine.currentTeamIndex {
+                        frameOwnGoal = true
+                    } else {
+                        turnEnemyHits.insert(wormID)
+                    }
+                }
 
             case .wormDrowned(let wormID, let pos):
                 spawnWaterSplash(at: pos)
-                if wormID > 0 {
+                if wormID >= 0 {
                     spawnFloatingText("PLATSCH!", at: CGPoint(x: pos.x, y: pos.y + 46), color: SKColor(red: 0.48, green: 0.90, blue: 1.0, alpha: 1), fontSize: 28)
+                    cameraShake.add(0.2)
                 }
-                SoundEngine.shared.play(.splash)
+                SoundEngine.shared.play(.splash, at: pos)
 
             case .wormJumped(let pos, _):
                 spawnSmokePuff(at: CGPoint(x: pos.x, y: pos.y - 12), radius: 8, alpha: 0.45)
-                SoundEngine.shared.play(.jump)
+                JuiceFX.dust(at: CGPoint(x: pos.x, y: pos.y - 14), in: fxLayer, amount: 4, spread: 10)
+                wormNodes[engine.activeWormID]?.punchSquash(-0.22)
+                SoundEngine.shared.play(.jump, at: pos)
 
             case .projectileFired(let weapon, let pos):
-                spawnSmokePuff(at: pos, radius: 13, alpha: 0.72)
-                SoundEngine.shared.play(weapon == .shotgun ? .shotgun : .bazookaFire)
+                switch weapon {
+                case .airstrike:
+                    SoundEngine.shared.play(.airstrikeWhistle, at: pos)
+                case .bazooka:
+                    spawnSmokePuff(at: pos, radius: 13, alpha: 0.72)
+                    let angle = engine.activeWorm?.worldAimAngle ?? 0
+                    JuiceFX.muzzleFlash(at: pos, angle: angle, in: fxLayer)
+                    cameraShake.addKick(dx: -cos(angle) * 18, dy: -sin(angle) * 18)
+                    impactFeedback(at: pos, trauma: 0.14)
+                    SoundEngine.shared.play(.bazookaFire, at: pos)
+                case .shotgun:
+                    SoundEngine.shared.play(.shotgun, at: pos)
+                default:
+                    spawnSmokePuff(at: pos, radius: 9, alpha: 0.5)
+                    SoundEngine.shared.play(.throwWhoosh, at: pos)
+                }
 
-            case .grenadeBounce:
-                SoundEngine.shared.play(.grenadeBounce)
+            case .grenadeBounce(let pos):
+                SoundEngine.shared.play(.grenadeBounce, at: pos)
+                JuiceFX.dust(at: pos, in: fxLayer, amount: 2, spread: 4)
 
             case .crateCollected(let pos, let label, let isHealth):
                 let col = isHealth ? SKColor(red: 0.34, green: 0.96, blue: 0.56, alpha: 1) : SKColor(red: 1.0, green: 0.88, blue: 0.30, alpha: 1)
                 spawnSparkleBurst(at: pos, color: col)
+                JuiceFX.confetti(at: pos, in: fxLayer, colors: [col, Art.cream])
                 spawnFloatingText(label, at: CGPoint(x: pos.x, y: pos.y + 28), color: col, fontSize: 26)
-                SoundEngine.shared.play(.cratePickup)
+                SoundEngine.shared.play(.cratePickup, at: pos)
 
             case .crateDropped(let pos, let isHealth):
                 let col = isHealth ? Art.leaf : Art.sun
                 let text = isHealth ? "MEDIZINKISTE!" : "WAFFENKISTE!"
                 spawnFloatingText(text, at: CGPoint(x: pos.x, y: min(WorldConstants.height - 120, pos.y - 40)), color: col, fontSize: 24)
-                SoundEngine.shared.play(.cratePickup)
+                SoundEngine.shared.play(.cratePickup, at: pos)
 
             case .turnStarted:
+                turnEnemyHits.removeAll()
+                turnAnnouncedHits = 0
+                turnAnnouncedOwnGoal = false
+                lastTickSecond = -1
                 SoundEngine.shared.play(.turnStart)
+                // Pop the turn banner in with a little overshoot
+                turnBannerNode.removeAction(forKey: "pop")
+                turnBannerNode.setScale(0.5)
+                let up = SKAction.scale(to: 1.08, duration: 0.16)
+                up.timingMode = .easeOut
+                turnBannerNode.run(.sequence([up, .scale(to: 1.0, duration: 0.1)]), withKey: "pop")
 
             case .suddenDeathTriggered:
-                spawnFloatingText("WASSER STEIGT!", at: CGPoint(x: WorldConstants.width * 0.5, y: WorldConstants.height * 0.65), color: SKColor(red: 1.0, green: 0.38, blue: 0.34, alpha: 1), fontSize: 44)
+                JuiceFX.announce("WASSERALARM!", subtitle: "Das Wasser steigt!", color: Art.coral, in: hudLayer)
+                JuiceFX.screenFlash(in: hudCamera, color: Art.coral, alpha: 0.35, duration: 0.5)
+                cameraShake.add(0.5)
+                SoundEngine.shared.play(.suddenDeathAlarm)
 
             case .holyChoir(let pos):
                 spawnSparkleBurst(at: pos, color: SKColor(red: 1.0, green: 0.92, blue: 0.34, alpha: 1))
                 spawnFloatingText("HALLELUJA!", at: CGPoint(x: pos.x, y: pos.y + 48), color: SKColor(red: 1.0, green: 0.92, blue: 0.34, alpha: 1), fontSize: 38)
-                SoundEngine.shared.play(.holyChoir)
+                SoundEngine.shared.play(.holyChoir, at: pos)
 
             case .matchEnded(let winnerTeamIndex):
+                SoundEngine.shared.stopCharge()
+                SoundEngine.shared.stopMusic()
                 SoundEngine.shared.play(.victory)
                 if !didNotifyMatchEnd {
                     didNotifyMatchEnd = true
                     gameDelegate?.gameSceneDidFinishMatch(winnerTeamIndex: winnerTeamIndex, teams: engine.teams)
                 }
             }
+        }
+
+        // Heavy hits freeze the frame for a beat so they land
+        if frameMaxDamage > 0 {
+            hitStopRemaining = max(hitStopRemaining, frameMaxDamage >= 35 ? 0.11 : 0.06)
+        } else if frameHadExplosion {
+            hitStopRemaining = max(hitStopRemaining, 0.03)
+        }
+        // Own goals only count for blasts, not for clumsy fall damage
+        announceTurnHighlights(frameMaxDamage: frameMaxDamage, ownGoal: frameOwnGoal && frameHadExplosion)
+    }
+
+    /// Announcer stingers for multi-hits, huge hits and own goals.
+    private func announceTurnHighlights(frameMaxDamage: Int, ownGoal: Bool) {
+        let hits = turnEnemyHits.count
+        if hits >= 2 && hits > turnAnnouncedHits {
+            turnAnnouncedHits = hits
+            let text: String
+            switch hits {
+            case 2: text = "DOPPELTREFFER!"
+            case 3: text = "DREIFACHTREFFER!"
+            default: text = "MEGA-TREFFER!"
+            }
+            JuiceFX.announce(text, subtitle: "\(hits) Würmer erwischt", color: Art.sun, in: hudLayer)
+            SoundEngine.shared.play(.comboStinger)
+        } else if frameMaxDamage >= 45 && turnAnnouncedHits == 0 {
+            turnAnnouncedHits = 1
+            JuiceFX.announce("VOLLTREFFER!", subtitle: "\(frameMaxDamage) Schaden", color: Art.sun, in: hudLayer)
+            SoundEngine.shared.play(.comboStinger)
+        } else if ownGoal && !turnAnnouncedOwnGoal && turnEnemyHits.isEmpty {
+            turnAnnouncedOwnGoal = true
+            JuiceFX.announce("EIGENTOR!", subtitle: "Autsch…", color: Art.coral, in: hudLayer)
         }
     }
 
@@ -1890,6 +2215,7 @@ final class GameScene: SKScene {
             star.fillColor = colors[i % colors.count]
             star.strokeColor = .clear
             star.position = center
+            star.zPosition = JuiceFX.Z.sparks
             fxLayer.addChild(star)
             let angle = CGFloat(i) / 14.0 * .pi * 2 + CGFloat.random(in: -0.2...0.2)
             let dist = CGFloat.random(in: 38...88)
@@ -1905,59 +2231,10 @@ final class GameScene: SKScene {
     }
 
     private func spawnExplosionFX(at center: CGPoint, radius: CGFloat, isHoly: Bool) {
-        let ring = SKShapeNode(circleOfRadius: radius * 0.3)
-        ring.position = center
-        ring.strokeColor = isHoly ? Art.sun : Art.cream
-        ring.fillColor = .clear
-        ring.lineWidth = isHoly ? 7 : 4.5
-        fxLayer.addChild(ring)
-        ring.run(.sequence([
-            .group([.scale(to: 3.6, duration: 0.32), .fadeOut(withDuration: 0.32)]),
-            .removeFromParent()
-        ]))
-
-        let core = SKShapeNode(circleOfRadius: radius * 0.85)
-        core.position = center
-        core.fillColor = isHoly ? Art.sun : SKColor(red: 1.0, green: 0.58, blue: 0.22, alpha: 1)
-        core.strokeColor = Art.ink
-        core.lineWidth = 4
-        fxLayer.addChild(core)
-        core.run(.sequence([
-            .group([.scale(to: 1.45, duration: 0.22), .fadeOut(withDuration: 0.26)]),
-            .removeFromParent()
-        ]))
-
-        let smokeCount = isHoly ? 16 : 9
-        for _ in 0..<smokeCount {
-            let off = CGPoint(
-                x: center.x + CGFloat.random(in: -radius * 0.55...radius * 0.55),
-                y: center.y + CGFloat.random(in: -radius * 0.55...radius * 0.55)
-            )
-            spawnSmokePuff(at: off, radius: CGFloat.random(in: 14...28), alpha: 0.65)
+        let debris = engine.terrain.sampleColors(around: center, radius: radius, count: 3).map {
+            SKColor(red: CGFloat($0.r) / 255, green: CGFloat($0.g) / 255, blue: CGFloat($0.b) / 255, alpha: 1)
         }
-
-        let debrisCount = isHoly ? 28 : 16
-        for _ in 0..<debrisCount {
-            let chunk = SKShapeNode(circleOfRadius: CGFloat.random(in: 3...6.5))
-            chunk.fillColor = Bool.random() ? Art.sun : SKColor(red: 0.55, green: 0.36, blue: 0.26, alpha: 1)
-            chunk.strokeColor = Art.ink
-            chunk.lineWidth = 1.5
-            chunk.position = center
-            fxLayer.addChild(chunk)
-
-            let angle = CGFloat.random(in: 0...(.pi * 2))
-            let dist = CGFloat.random(in: radius * 0.8...radius * 2.5)
-            let dx = cos(angle) * dist
-            let dy = sin(angle) * dist + 45
-            let dur = TimeInterval.random(in: 0.35...0.70)
-            chunk.run(.sequence([
-                .group([
-                    .moveBy(x: dx, y: dy, duration: dur),
-                    .fadeOut(withDuration: dur)
-                ]),
-                .removeFromParent()
-            ]))
-        }
+        JuiceFX.explosion(at: center, radius: radius, isHoly: isHoly, debrisColors: debris, wind: engine.wind, in: fxLayer)
     }
 
     private func spawnSmokePuff(at point: CGPoint, radius: CGFloat, alpha: CGFloat) {
@@ -1965,6 +2242,7 @@ final class GameScene: SKScene {
         puff.position = point
         puff.fillColor = Art.cream.withAlphaComponent(alpha)
         puff.strokeColor = .clear
+        puff.zPosition = JuiceFX.Z.smoke
         fxLayer.addChild(puff)
         puff.run(.sequence([
             .group([
@@ -1980,9 +2258,19 @@ final class GameScene: SKScene {
         let path = CGMutablePath()
         path.move(to: start)
         path.addLine(to: end)
+        let glow = SKShapeNode(path: path)
+        glow.strokeColor = Art.sun
+        glow.lineWidth = 16
+        glow.alpha = 0.45
+        glow.blendMode = .add
+        glow.zPosition = JuiceFX.Z.glow
+        fxLayer.addChild(glow)
+        glow.run(.sequence([.fadeOut(withDuration: 0.22), .removeFromParent()]))
+
         let line = SKShapeNode(path: path)
-        line.strokeColor = Art.sun
+        line.strokeColor = Art.cream
         line.lineWidth = 4.2
+        line.zPosition = JuiceFX.Z.sparks
         fxLayer.addChild(line)
         line.run(.sequence([
             .fadeOut(withDuration: 0.16),
@@ -1991,23 +2279,7 @@ final class GameScene: SKScene {
     }
 
     private func spawnWaterSplash(at point: CGPoint) {
-        for _ in 0..<18 {
-            let drop = SKShapeNode(circleOfRadius: CGFloat.random(in: 3.5...7.5))
-            drop.fillColor = Art.cream.withAlphaComponent(0.92)
-            drop.strokeColor = Art.lagoon
-            drop.lineWidth = 1.5
-            drop.position = point
-            fxLayer.addChild(drop)
-            let dx = CGFloat.random(in: -80...80)
-            let dy = CGFloat.random(in: 50...155)
-            drop.run(.sequence([
-                .group([
-                    .moveBy(x: dx, y: dy, duration: 0.36),
-                    .fadeOut(withDuration: 0.48)
-                ]),
-                .removeFromParent()
-            ]))
-        }
+        JuiceFX.waterSplash(at: point, in: fxLayer, waterColor: engine.config.mapTheme.waterColor)
     }
 
     private func spawnFloatingText(_ text: String, at point: CGPoint, color: SKColor, fontSize: CGFloat) {
@@ -2021,6 +2293,7 @@ final class GameScene: SKScene {
         shadow.zPosition = -1
         label.addChild(shadow)
 
+        label.zPosition = JuiceFX.Z.text
         label.setScale(0.6)
         label.run(.scale(to: 1.0, duration: 0.14))
         fxLayer.addChild(label)
