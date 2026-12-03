@@ -1,45 +1,65 @@
 import Foundation
+import CoreGraphics
 import AVFoundation
 
-enum SoundEffect: CaseIterable {
-    case bazookaFire
-    case grenadeBounce
-    case explosion
-    case holyExplosion
-    case shotgun
-    case jump
-    case splash
-    case hurt
-    case turnStart
-    case cratePickup
-    case holyChoir
-    case victory
-    case sheepBaa
-    case firePunch
-    case dynamitePlace
-    case ropeHook
-    case baseballCrack
-    case teleportWarp
-    case jetpackPuff
-}
-
+/// Plays the procedurally synthesized effects (see `Synth.swift`), the music
+/// loop and the seaside ambience.
+///
+/// Signal flow:
+///   16 mono SFX voices ─┐
+///                        ├─ sfxMixer ─ reverb (short room) ─┐
+///   charge voice ───────┘                                   ├─ mainMixer ─ out
+///   music (stereo loop) ─ musicMixer ───────────────────────┤
+///   ambience (stereo loop) ─ ambienceMixer ─────────────────┘
+///
+/// Effects are panned and attenuated by their world position relative to the
+/// camera, so an explosion on the far left of the map sounds like it.
 final class SoundEngine {
     static let shared = SoundEngine()
 
     private let engine = AVAudioEngine()
-    private let playerPool: [AVAudioPlayerNode]
-    private var poolIndex = 0
-    private var buffers: [SoundEffect: AVAudioPCMBuffer] = [:]
-    private let format: AVAudioFormat
+    private let monoFormat: AVAudioFormat
+    private let stereoFormat: AVAudioFormat
+    private let sfxMixer = AVAudioMixerNode()
+    private let musicMixer = AVAudioMixerNode()
+    private let ambienceMixer = AVAudioMixerNode()
+    private let reverb = AVAudioUnitReverb()
+    private let voices: [AVAudioPlayerNode]
+    private var voiceBusyUntil: [TimeInterval]
+    private let chargeVoice = AVAudioPlayerNode()
+    private let musicPlayer = AVAudioPlayerNode()
+    private let ambiencePlayer = AVAudioPlayerNode()
+
+    private var buffers: [SoundEffect: [AVAudioPCMBuffer]] = [:]
+    private var lastVariant: [SoundEffect: Int] = [:]
+    private var lastPlayTime: [SoundEffect: TimeInterval] = [:]
+    private var musicBuffer: AVAudioPCMBuffer?
+    private var ambienceBuffer: AVAudioPCMBuffer?
     private var isReady = false
-    var isMuted = false
+    private var wantsMusic = false
+    private var musicScheduled = false
+
+    /// Listener (camera) for positional audio, in world coordinates.
+    var listenerX: CGFloat = 0
+    var listenerHalfWidth: CGFloat = 960
+
+    /// Music volume multiplier for ducking under big explosions.
+    private var duck: Float = 1.0
+    private let musicLevel: Float = 0.36
+    private let ambienceLevel: Float = 0.30
+
+    var isMuted = false {
+        didSet { engine.mainMixerNode.outputVolume = isMuted ? 0 : 0.9 }
+    }
 
     private init() {
         let sampleRate = 44100.0
-        self.format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
-        self.playerPool = (0..<6).map { _ in AVAudioPlayerNode() }
+        self.monoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+        self.stereoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
+        self.voices = (0..<16).map { _ in AVAudioPlayerNode() }
+        self.voiceBusyUntil = Array(repeating: 0, count: 16)
         setupEngine()
-        generateBuffers()
+        generateBuffersInBackground()
     }
 
     private func setupEngine() {
@@ -52,205 +72,222 @@ final class SoundEngine {
         }
         #endif
 
-        for player in playerPool {
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: format)
+        engine.attach(sfxMixer)
+        engine.attach(reverb)
+        engine.attach(musicMixer)
+        engine.attach(ambienceMixer)
+        for voice in voices {
+            engine.attach(voice)
+            engine.connect(voice, to: sfxMixer, format: monoFormat)
         }
-        engine.mainMixerNode.outputVolume = 0.72
+        engine.attach(chargeVoice)
+        engine.connect(chargeVoice, to: sfxMixer, format: monoFormat)
+        engine.attach(musicPlayer)
+        engine.attach(ambiencePlayer)
+        engine.connect(musicPlayer, to: musicMixer, format: stereoFormat)
+        engine.connect(ambiencePlayer, to: ambienceMixer, format: stereoFormat)
+
+        reverb.loadFactoryPreset(.mediumRoom)
+        reverb.wetDryMix = 14
+        engine.connect(sfxMixer, to: reverb, format: stereoFormat)
+        engine.connect(reverb, to: engine.mainMixerNode, format: stereoFormat)
+        engine.connect(musicMixer, to: engine.mainMixerNode, format: stereoFormat)
+        engine.connect(ambienceMixer, to: engine.mainMixerNode, format: stereoFormat)
+
+        musicMixer.outputVolume = musicLevel
+        ambienceMixer.outputVolume = ambienceLevel
+        engine.mainMixerNode.outputVolume = 0.9
+        isReady = startEngineIfNeeded()
+    }
+
+    @discardableResult
+    private func startEngineIfNeeded() -> Bool {
+        if engine.isRunning { return true }
         do {
             try engine.start()
-            isReady = true
+            // An engine restart (e.g. after an audio route change) stops every player.
+            musicScheduled = false
+            return true
         } catch {
-            isReady = false
+            return false
         }
     }
 
-    func play(_ effect: SoundEffect) {
-        guard !isMuted, isReady, let buffer = buffers[effect] else { return }
-        if !engine.isRunning {
-            try? engine.start()
-        }
-        let player = playerPool[poolIndex]
-        poolIndex = (poolIndex + 1) % playerPool.count
-        player.stop()
-        player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
-        player.play()
-    }
-
-    // MARK: - Procedural Waveform Generation
-
-    private func generateBuffers() {
-        let twoPi: Double = 2.0 * Double.pi
-
-        buffers[.bazookaFire] = makeBuffer(duration: 0.34) { t, _ in
-            let env: Double = exp(-t * 7.5)
-            let freq: Double = 240.0 * exp(-t * 4.5) + 70.0
-            let tone: Double = sin(twoPi * freq * t) * 0.55
-            let noise: Double = Double.random(in: -1.0...1.0) * 0.45
-            return Float((tone + noise) * env * 0.65)
-        }
-
-        buffers[.grenadeBounce] = makeBuffer(duration: 0.11) { t, _ in
-            let env: Double = exp(-t * 36.0)
-            let low: Double = sin(twoPi * 640.0 * t) * 0.6
-            let high: Double = sin(twoPi * 1180.0 * t) * 0.4
-            return Float((low + high) * env * 0.5)
-        }
-
-        buffers[.explosion] = makeBuffer(duration: 0.65) { t, _ in
-            let env: Double = exp(-t * 4.2)
-            let subFreq: Double = 92.0 * exp(-t * 3.8) + 28.0
-            let sub: Double = sin(twoPi * subFreq * t) * 0.55
-            let rumble: Double = Double.random(in: -1.0...1.0) * 0.65
-            return Float((sub + rumble) * env * 0.85)
-        }
-
-        buffers[.holyExplosion] = makeBuffer(duration: 0.95) { t, _ in
-            let env: Double = exp(-t * 2.8)
-            let subFreq: Double = 110.0 * exp(-t * 3.0) + 24.0
-            let sub: Double = sin(twoPi * subFreq * t) * 0.55
-            let shimmer: Double = sin(twoPi * 523.25 * t) * exp(-t * 6.0) * 0.25
-            let rumble: Double = Double.random(in: -1.0...1.0) * 0.60
-            return Float((sub + rumble + shimmer) * env * 0.9)
-        }
-
-        buffers[.shotgun] = makeBuffer(duration: 0.24) { t, _ in
-            let env: Double = exp(-t * 16.0)
-            let crack: Double = Double.random(in: -1.0...1.0) * 0.78
-            let punchFreq: Double = 180.0 * exp(-t * 12.0)
-            let punch: Double = sin(twoPi * punchFreq * t) * 0.42
-            return Float((crack + punch) * env * 0.8)
-        }
-
-        buffers[.jump] = makeBuffer(duration: 0.18) { t, _ in
-            let env: Double = exp(-t * 12.0)
-            let freq: Double = 230.0 + t * 1450.0
-            let wave: Double = sin(twoPi * freq * t)
-            return Float(wave * env * 0.42)
-        }
-
-        buffers[.splash] = makeBuffer(duration: 0.42) { t, _ in
-            let env: Double = exp(-t * 6.5)
-            let bubbleMod: Double = sin(t * 48.0) * 180.0
-            let bubbleFreq: Double = 380.0 + bubbleMod
-            let bubbles: Double = sin(twoPi * bubbleFreq * t) * 0.35
-            let spray: Double = Double.random(in: -1.0...1.0) * 0.55
-            return Float((bubbles + spray) * env * 0.6)
-        }
-
-        buffers[.hurt] = makeBuffer(duration: 0.20) { t, _ in
-            let env: Double = exp(-t * 14.0)
-            let freq: Double = 420.0 * exp(-t * 4.5) + 140.0
-            let wave: Double = sin(twoPi * freq * t)
-            return Float(wave * env * 0.48)
-        }
-
-        buffers[.turnStart] = makeBuffer(duration: 0.28) { t, _ in
-            let noteFreq: Double = t < 0.11 ? 523.25 : 659.25
-            let localT: Double = t < 0.11 ? t : (t - 0.11)
-            let env: Double = exp(-localT * 10.0)
-            let wave: Double = sin(twoPi * noteFreq * t)
-            return Float(wave * env * 0.36)
-        }
-
-        buffers[.cratePickup] = makeBuffer(duration: 0.32) { t, _ in
-            let freq: Double = t < 0.10 ? 587.33 : (t < 0.20 ? 783.99 : 1046.50)
-            let localT: Double = t.truncatingRemainder(dividingBy: 0.10)
-            let env: Double = exp(-localT * 12.0)
-            let wave: Double = sin(twoPi * freq * t)
-            return Float(wave * env * 0.36)
-        }
-
-        buffers[.holyChoir] = makeBuffer(duration: 0.72) { t, _ in
-            let attack: Double = min(1.0, t / 0.12)
-            let release: Double = max(0.0, 1.0 - max(0.0, (t - 0.45) / 0.27))
-            let env: Double = attack * release
-            let c5: Double = sin(twoPi * 523.25 * t)
-            let e5: Double = sin(twoPi * 659.25 * t)
-            let g5: Double = sin(twoPi * 783.99 * t)
-            let c6: Double = sin(twoPi * 1046.50 * t) * 0.5
-            let chord: Double = c5 + e5 + g5 + c6
-            return Float(chord * 0.18 * env)
-        }
-
-        buffers[.victory] = makeBuffer(duration: 0.75) { t, _ in
-            let notes: [(Double, Double)] = [
-                (0.0, 523.25),
-                (0.14, 659.25),
-                (0.28, 783.99),
-                (0.44, 1046.5)
-            ]
-            var sample: Double = 0.0
-            for (start, freq) in notes where t >= start {
-                let lt: Double = t - start
-                let noteWave: Double = sin(twoPi * freq * lt)
-                let noteEnv: Double = exp(-lt * 5.2)
-                sample += noteWave * noteEnv * 0.28
+    /// Synthesis takes a fraction of a second in release builds; do it off the
+    /// main thread and hand the finished buffers over in one go.
+    private func generateBuffersInBackground() {
+        let mono = monoFormat
+        let stereo = stereoFormat
+        DispatchQueue.global(qos: .userInitiated).async {
+            let sr: Double = mono.sampleRate
+            var rendered: [SoundEffect: [AVAudioPCMBuffer]] = [:]
+            for effect in SoundEffect.allCases {
+                var list: [AVAudioPCMBuffer] = []
+                for v in 0..<effect.variantCount {
+                    let samples: [Float] = SoundSynth.render(effect, variant: v, sampleRate: sr)
+                    if let buffer = SoundEngine.makeBuffer(format: mono, left: samples, right: nil) {
+                        list.append(buffer)
+                    }
+                }
+                rendered[effect] = list
             }
-            return Float(sample)
-        }
-
-        buffers[.sheepBaa] = makeBuffer(duration: 0.36) { t, _ in
-            let env: Double = sin(min(1.0, t / 0.36) * Double.pi)
-            let vibrato: Double = sin(twoPi * 26.0 * t) * 28.0
-            let f1: Double = 360.0 + vibrato
-            let f2: Double = 720.0 + vibrato * 1.5
-            let voice: Double = sin(twoPi * f1 * t) * 0.45 + sin(twoPi * f2 * t) * 0.25
-            return Float(voice * env * 0.55)
-        }
-
-        buffers[.firePunch] = makeBuffer(duration: 0.32) { t, _ in
-            let env: Double = exp(-t * 6.0)
-            let sweep: Double = 180.0 + t * 950.0
-            let punch: Double = sin(twoPi * sweep * t) * 0.5
-            let whoosh: Double = Double.random(in: -1.0...1.0) * 0.55
-            return Float((punch + whoosh) * env * 0.78)
-        }
-
-        buffers[.dynamitePlace] = makeBuffer(duration: 0.16) { t, _ in
-            let env: Double = exp(-t * 20.0)
-            let thud: Double = sin(twoPi * 150.0 * t) * 0.5
-            let sizzle: Double = Double.random(in: -1.0...1.0) * 0.35
-            return Float((thud + sizzle) * env * 0.6)
-        }
-
-        buffers[.ropeHook] = makeBuffer(duration: 0.14) { t, _ in
-            let env: Double = exp(-t * 26.0)
-            let clink: Double = sin(twoPi * 1420.0 * t) * 0.55 + sin(twoPi * 2180.0 * t) * 0.35
-            return Float(clink * env * 0.55)
-        }
-
-        buffers[.baseballCrack] = makeBuffer(duration: 0.22) { t, _ in
-            let env: Double = exp(-t * 22.0)
-            let wood: Double = sin(twoPi * 520.0 * t) * 0.65 + sin(twoPi * 980.0 * t) * 0.35
-            let snap: Double = Double.random(in: -1.0...1.0) * 0.55 * exp(-t * 45.0)
-            return Float((wood + snap) * env * 0.88)
-        }
-
-        buffers[.teleportWarp] = makeBuffer(duration: 0.42) { t, _ in
-            let env: Double = sin(min(1.0, t / 0.42) * Double.pi)
-            let sweep: Double = 360.0 + t * 1850.0
-            let chime: Double = sin(twoPi * sweep * t) * 0.45 + sin(twoPi * (sweep * 1.5) * t) * 0.25
-            return Float(chime * env * 0.52)
-        }
-
-        buffers[.jetpackPuff] = makeBuffer(duration: 0.18) { t, _ in
-            let env: Double = exp(-t * 9.0)
-            let roar: Double = Double.random(in: -1.0...1.0) * 0.48
-            let bass: Double = sin(twoPi * 115.0 * t) * 0.35
-            return Float((roar + bass) * env * 0.55)
+            let ambience = MusicComposer.renderAmbience(sampleRate: sr)
+            let ambienceBuffer = SoundEngine.makeBuffer(format: stereo, left: ambience.left, right: ambience.right)
+            let finished = rendered
+            DispatchQueue.main.async {
+                self.buffers = finished
+                self.ambienceBuffer = ambienceBuffer
+                if self.wantsMusic { self.scheduleLoopsIfNeeded() }
+            }
+            // The music loop is the slowest part; it arrives a moment later.
+            let music = MusicComposer.renderLoop(sampleRate: sr)
+            let musicBuffer = SoundEngine.makeBuffer(format: stereo, left: music.left, right: music.right)
+            DispatchQueue.main.async {
+                self.musicBuffer = musicBuffer
+                self.musicScheduled = false
+                if self.wantsMusic { self.scheduleLoopsIfNeeded() }
+            }
         }
     }
 
-    private func makeBuffer(duration: Double, sample: (Double, Double) -> Float) -> AVAudioPCMBuffer? {
-        let frameCount = AVAudioFrameCount(format.sampleRate * duration)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return nil }
-        buffer.frameLength = frameCount
-        guard let ptr = buffer.floatChannelData?[0] else { return nil }
-        let sr = format.sampleRate
-        for i in 0..<Int(frameCount) {
-            ptr[i] = max(-1.0, min(1.0, sample(Double(i) / sr, duration)))
+    private static func makeBuffer(format: AVAudioFormat, left: [Float], right: [Float]?) -> AVAudioPCMBuffer? {
+        let frames = AVAudioFrameCount(left.count)
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let channels = buffer.floatChannelData else { return nil }
+        buffer.frameLength = frames
+        let l = channels[0]
+        for i in 0..<left.count { l[i] = left[i] }
+        if format.channelCount > 1 {
+            let r = channels[1]
+            let src: [Float] = right ?? left
+            for i in 0..<min(src.count, left.count) { r[i] = src[i] }
         }
         return buffer
+    }
+
+    // MARK: - Effects
+
+    /// Plays an effect. With a world position it is panned and attenuated
+    /// relative to the camera.
+    func play(_ effect: SoundEffect, at worldPoint: CGPoint? = nil, volume: Float = 1.0) {
+        guard !isMuted, isReady, let variants = buffers[effect], !variants.isEmpty else { return }
+        guard startEngineIfNeeded() else { return }
+
+        // Rate-limit identical sounds fired in the same instant (cluster bombs,
+        // multi-worm hits) so they thicken instead of clipping.
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastPlayTime[effect], now - last < 0.035 { return }
+        lastPlayTime[effect] = now
+
+        // Pick a different variant than last time
+        var index = 0
+        if variants.count > 1 {
+            index = Int.random(in: 0..<variants.count)
+            if index == lastVariant[effect] { index = (index + 1) % variants.count }
+        }
+        lastVariant[effect] = index
+        let buffer = variants[index]
+
+        var pan: Float = 0
+        var gain: Float = volume
+        if let p = worldPoint {
+            let half = max(200, listenerHalfWidth)
+            let rel = Float((p.x - listenerX) / half)
+            pan = max(-0.85, min(0.85, rel * 0.75))
+            let beyond = max(0, abs(rel) - 1.0)
+            gain *= max(0.35, 1.0 - beyond * 0.6)
+        }
+
+        let voiceIndex = pickVoice(now: now)
+        let voice = voices[voiceIndex]
+        let duration = Double(buffer.frameLength) / monoFormat.sampleRate
+        voiceBusyUntil[voiceIndex] = now + duration
+        voice.stop()
+        voice.volume = gain
+        voice.pan = pan
+        voice.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+        voice.play()
+
+        if effect == .explosionBig || effect == .holyExplosion {
+            duck = 0.35
+        } else if effect == .explosion {
+            duck = min(duck, 0.55)
+        }
+    }
+
+    private func pickVoice(now: TimeInterval) -> Int {
+        var best = 0
+        var bestUntil = TimeInterval.greatestFiniteMagnitude
+        for i in 0..<voices.count {
+            if voiceBusyUntil[i] <= now { return i }
+            if voiceBusyUntil[i] < bestUntil {
+                bestUntil = voiceBusyUntil[i]
+                best = i
+            }
+        }
+        return best
+    }
+
+    // MARK: - Charge-up tone
+
+    func startCharge() {
+        guard !isMuted, isReady, let buffer = buffers[.chargeUp]?.first else { return }
+        guard startEngineIfNeeded() else { return }
+        chargeVoice.stop()
+        chargeVoice.volume = 0.8
+        chargeVoice.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+        chargeVoice.play()
+    }
+
+    func stopCharge() {
+        chargeVoice.stop()
+    }
+
+    // MARK: - Music & ambience
+
+    func startMusic() {
+        wantsMusic = true
+        musicMixer.outputVolume = 0
+        scheduleLoopsIfNeeded()
+    }
+
+    func stopMusic() {
+        wantsMusic = false
+        musicPlayer.stop()
+        ambiencePlayer.stop()
+        musicScheduled = false
+    }
+
+    private func scheduleLoopsIfNeeded() {
+        guard isReady, wantsMusic, startEngineIfNeeded() else { return }
+        if !ambiencePlayer.isPlaying, let amb = ambienceBuffer {
+            ambiencePlayer.scheduleBuffer(amb, at: nil, options: .loops, completionHandler: nil)
+            ambiencePlayer.play()
+        }
+        if !musicScheduled, let music = musicBuffer {
+            musicPlayer.stop()
+            musicPlayer.scheduleBuffer(music, at: nil, options: .loops, completionHandler: nil)
+            musicPlayer.play()
+            musicScheduled = true
+        }
+    }
+
+    /// Call once per frame: fades music in, recovers from ducking, and restarts
+    /// the loops if the audio engine was interrupted.
+    func update(dt: TimeInterval) {
+        guard isReady else { return }
+        if wantsMusic && (!musicScheduled || !engine.isRunning) {
+            scheduleLoopsIfNeeded()
+        }
+        let recover = Float(dt) * 0.9
+        duck = min(1.0, duck + recover)
+        let target = wantsMusic ? musicLevel * duck : 0
+        let current = musicMixer.outputVolume
+        let step = Float(dt) * 0.6
+        if current < target {
+            musicMixer.outputVolume = min(target, current + step)
+        } else {
+            musicMixer.outputVolume = max(target, current - step * 3)
+        }
     }
 }

@@ -17,6 +17,8 @@
 		E0DA5A519C6AE68C96B3E859 /* InputState.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6558559833D4EDE2B9F6471 /* InputState.swift */; };
 		1E417141C2867E6EF74CAF36 /* GameViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CDE1722FD4C3262E72445B4 /* GameViewController.swift */; };
 		435E955F6E9E4EE3AE7C1141 /* WormNode.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26721ED5F642DEA71E2D1D46 /* WormNode.swift */; };
+		5A17E5D0C0FFEE0000000003 /* JuiceFX.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A17E5D0C0FFEE0000000004 /* JuiceFX.swift */; };
+		5A17E5D0C0FFEE0000000001 /* Synth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A17E5D0C0FFEE0000000002 /* Synth.swift */; };
 		1EC0AE3F403FA07AA21B0665 /* GameScene.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DEBE2B22CD3273F58150352 /* GameScene.swift */; };
 		2C84AF1B44A041AFC7EC7107 /* SetupMenuView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A83E58ACC5CD65EC5040309 /* SetupMenuView.swift */; };
 		67F8EFD12D88F7BA184DB0B5 /* PauseOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C16EFA52F3316F07DA0C087 /* PauseOverlayView.swift */; };
@@ -46,6 +48,8 @@
 		D6558559833D4EDE2B9F6471 /* InputState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WormageddonTV/Input/InputState.swift"; sourceTree = SOURCE_ROOT; };
 		2CDE1722FD4C3262E72445B4 /* GameViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WormageddonTV/Input/GameViewController.swift"; sourceTree = SOURCE_ROOT; };
 		26721ED5F642DEA71E2D1D46 /* WormNode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WormageddonTV/Scene/WormNode.swift"; sourceTree = SOURCE_ROOT; };
+		5A17E5D0C0FFEE0000000004 /* JuiceFX.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WormageddonTV/Scene/JuiceFX.swift"; sourceTree = SOURCE_ROOT; };
+		5A17E5D0C0FFEE0000000002 /* Synth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WormageddonTV/Engine/Synth.swift"; sourceTree = SOURCE_ROOT; };
 		4DEBE2B22CD3273F58150352 /* GameScene.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WormageddonTV/Scene/GameScene.swift"; sourceTree = SOURCE_ROOT; };
 		0A83E58ACC5CD65EC5040309 /* SetupMenuView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WormageddonTV/UI/SetupMenuView.swift"; sourceTree = SOURCE_ROOT; };
 		5C16EFA52F3316F07DA0C087 /* PauseOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WormageddonTV/UI/PauseOverlayView.swift"; sourceTree = SOURCE_ROOT; };
@@ -97,6 +101,8 @@
 				D6558559833D4EDE2B9F6471 /* InputState.swift */,
 				2CDE1722FD4C3262E72445B4 /* GameViewController.swift */,
 				26721ED5F642DEA71E2D1D46 /* WormNode.swift */,
+				5A17E5D0C0FFEE0000000004 /* JuiceFX.swift */,
+				5A17E5D0C0FFEE0000000002 /* Synth.swift */,
 				4DEBE2B22CD3273F58150352 /* GameScene.swift */,
 				0A83E58ACC5CD65EC5040309 /* SetupMenuView.swift */,
 				5C16EFA52F3316F07DA0C087 /* PauseOverlayView.swift */,
@@ -225,6 +231,8 @@
 				E0DA5A519C6AE68C96B3E859 /* InputState.swift in Sources */,
 				1E417141C2867E6EF74CAF36 /* GameViewController.swift in Sources */,
 				435E955F6E9E4EE3AE7C1141 /* WormNode.swift in Sources */,
+				5A17E5D0C0FFEE0000000003 /* JuiceFX.swift in Sources */,
+				5A17E5D0C0FFEE0000000001 /* Synth.swift in Sources */,
 				1EC0AE3F403FA07AA21B0665 /* GameScene.swift in Sources */,
 				2C84AF1B44A041AFC7EC7107 /* SetupMenuView.swift in Sources */,
 				67F8EFD12D88F7BA184DB0B5 /* PauseOverlayView.swift in Sources */,
